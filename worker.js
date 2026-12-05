@@ -845,6 +845,113 @@ async function sendWeCom(webhook, kind, author, title, url, env, extraLines) {
   return data;
 }
 
+// ===== 企微富通知：news 图文卡片 =====
+// 企微群机器人没有 video 消息类型（只有 text/markdown/image/news/file/voice/template_card），
+// 所以「发视频」的可行形态是图文卡片：群里显示大封面 + 标题 + 摘要，点开跳转视频页。
+// 图片动态则额外用 image 消息把原图直接发出来（企微只收 base64 内联的 jpg/png，≤2MB）。
+function biliImgUrl(u, suffix) {
+  var s = String(u || '').trim();
+  if (!s) return '';
+  if (s.indexOf('//') === 0) s = 'https:' + s;
+  else if (/^http:\/\//i.test(s)) s = 'https://' + s.slice(7);
+  if (suffix) {
+    // B站图片用 @ 后缀做尺寸/格式处理（如 @1192w.webp）：统一替换成 jpg 缩略，
+    // 企微 image 消息只接受 jpg/png，webp 会被拒。
+    var at = s.indexOf('@');
+    s = (at < 0 ? s : s.slice(0, at)) + suffix;
+  }
+  return s;
+}
+
+function bytesToBase64(u8) {
+  var chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  var out = '';
+  var len = u8.length;
+  for (var i = 0; i < len; i += 3) {
+    var b0 = u8[i];
+    var b1 = i + 1 < len ? u8[i + 1] : 0;
+    var b2 = i + 2 < len ? u8[i + 2] : 0;
+    out += chars[b0 >> 2];
+    out += chars[((b0 & 3) << 4) | (b1 >> 4)];
+    out += i + 1 < len ? chars[((b1 & 15) << 2) | (b2 >> 6)] : '=';
+    out += i + 2 < len ? chars[b2 & 63] : '=';
+  }
+  return out;
+}
+
+async function sendWeComNews(webhook, card, env, label) {
+  var article = {
+    title: truncate(card.title || 'B站更新', 40),
+    description: truncate(card.description || '', 150),
+    url: card.url || 'https://www.bilibili.com/',
+    picurl: biliImgUrl(card.picurl, '@640w.jpg')
+  };
+  if (!article.picurl) delete article.picurl; // 没有封面时不要传空串，否则企微可能判为无效参数
+  var resp = await fetch(webhook, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ msgtype: 'news', news: { articles: [article] } })
+  });
+  var data = await resp.json().catch(function () { return null; });
+  if (!resp.ok || (data && data.errcode !== undefined && data.errcode !== 0)) {
+    throw new Error('企微返回 ' + resp.status + ' ' + JSON.stringify(data || ''));
+  }
+  await addLog(env, 'info', '已发送企微图文通知：' + (label || '') + ' / ' + truncate(article.title, 40) + ' / ' + JSON.stringify(data || ''));
+  return data;
+}
+
+// 图片消息：下载 B站图（640 宽 jpg 缩略，体积小且格式合规）→ base64 + md5 → 发送。
+// 单张失败只记日志不抛错：图片发不出去不该让整条通知失败。
+async function sendWeComImage(webhook, imgUrl, env) {
+  try {
+    var u = biliImgUrl(imgUrl, '@640w.jpg');
+    if (!u) return false;
+    var resp = await fetch(u, { headers: { 'User-Agent': UA, 'Referer': 'https://www.bilibili.com/' } });
+    if (!resp.ok) return false;
+    var ctype = String(resp.headers.get('content-type') || '').toLowerCase();
+    if (!/jpeg|jpg|png/.test(ctype)) return false;
+    var buf = new Uint8Array(await resp.arrayBuffer());
+    if (!buf.length || buf.length > 1900000) return false;
+    var md5 = c189Md5Create();
+    md5.update(buf);
+    var r2 = await fetch(webhook, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ msgtype: 'image', image: { base64: bytesToBase64(buf), md5: md5.hex() } })
+    });
+    var d2 = await r2.json().catch(function () { return null; });
+    if (!r2.ok || (d2 && d2.errcode !== undefined && d2.errcode !== 0)) return false;
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+// 统一富通知：先发一张图文卡片；若带 pics（图片动态），再补发原图，最多 4 张避免刷屏。
+async function notifyRich(webhook, opts, env) {
+  var kind = opts.kind || '更新';
+  var author = opts.author || '未知';
+  var title = String(opts.title || '').trim();
+  var descParts = [];
+  if (opts.text) descParts.push(String(opts.text));
+  if (Array.isArray(opts.extraLines)) {
+    for (var i = 0; i < opts.extraLines.length; i++) if (opts.extraLines[i]) descParts.push(String(opts.extraLines[i]));
+  }
+  var card = {
+    title: author + ' 更新提醒：' + kind,
+    description: (title || '（无标题）') + (descParts.length ? ' ｜ ' + descParts.join(' / ') : ''),
+    url: opts.url || 'https://www.bilibili.com/',
+    picurl: opts.pic || (opts.pics && opts.pics[0]) || ''
+  };
+  var data = await sendWeComNews(webhook, card, env, kind);
+  var pics = Array.isArray(opts.pics) ? opts.pics.slice(0, 4) : [];
+  for (var j = 0; j < pics.length; j++) {
+    var okImg = await sendWeComImage(webhook, pics[j], env);
+    if (!okImg) await addLog(env, 'warn', '企微图片消息发送失败（已跳过该图）：' + truncate(pics[j], 80));
+  }
+  return data;
+}
+
 
 var dlProgressKey = 'dlProgress';
 
@@ -1791,7 +1898,26 @@ async function downloadAndUploadOnce(settings, up, bvid, title, env, manual, ret
   var videoUrl = 'https://www.bilibili.com/video/' + bvid;
   var apiUrl = settings.downloadApi + encodeURIComponent(videoUrl);
   if (manual) await writeDlProgress(env, { stage: 'start', message: '准备下载...', percent: 1 });
-  var download = await fetch(apiUrl, { method: 'GET', redirect: 'follow', headers: { 'User-Agent': UA, 'X-Bili-Cookie': String(settings.cookie || '') } });
+  // 取流方式：让 Vercel 只做「解析 + 302」，真正的字节由本 Worker 去 CDN 拉。
+  // 原因：Vercel 边缘出口到 B站 CDN（upos）经常 403/567 或连接悬挂（Akamai/海外 COS 节点拒绝机房 IP），
+  // 而它解析 playurl（api.bilibili.com）稳定可用（实测 0.85s 返回 302）。
+  // 这样既绕开 Vercel 出口风控，也不受 Edge 函数约 25s 的时长上限限制。
+  var useRedirect = !/[?&]mode=/.test(apiUrl);
+  var redirectUrl = useRedirect ? apiUrl + (apiUrl.indexOf('?') >= 0 ? '&' : '?') + 'mode=redirect' : apiUrl;
+  var download = await fetch(redirectUrl, {
+    method: 'GET',
+    redirect: 'manual',
+    headers: { 'User-Agent': UA, 'X-Bili-Cookie': String(settings.cookie || '') }
+  });
+  // 302 → 自己去 CDN 取流（不带 Cookie，只带 UA + Referer，避免把登录态发给 CDN）
+  var loc = (download.status >= 300 && download.status < 400) ? download.headers.get('location') : '';
+  if (loc) {
+    try { if (download.body) await download.body.cancel(); } catch (eL) {}
+    download = await fetch(loc, {
+      method: 'GET',
+      headers: { 'User-Agent': UA, 'Referer': 'https://www.bilibili.com/' }
+    });
+  }
   if (!download.ok) {
     // 失败时把响应体与关键来源头一起记进日志：567 这类非标准码不写明源头根本没法判断
     var errBody = '';
@@ -2030,6 +2156,32 @@ async function downloadAndUploadOnce(settings, up, bvid, title, env, manual, ret
   }
 }
 
+// 提取动态里的图片：图文动态(major.draw.items[].src)、opus 图文(major.opus.pics[].url)；
+// 转发动态自身没有图时取原动态(orig)的图。
+function dynPicsOf(item) {
+  var out = [];
+  function collect(node) {
+    var mod = node && node.modules && node.modules.module_dynamic ? node.modules.module_dynamic : null;
+    if (!mod) return;
+    var major = mod.major || {};
+    var draw = (major.draw && major.draw.items) || [];
+    for (var i = 0; i < draw.length; i++) {
+      var it = draw[i] || {};
+      var u = it.src || it.url || '';
+      if (u) out.push(u);
+    }
+    var opus = (major.opus && major.opus.pics) || [];
+    for (var k = 0; k < opus.length; k++) {
+      var p = opus[k] || {};
+      var pu = p.url || p.src || '';
+      if (pu) out.push(pu);
+    }
+  }
+  collect(item);
+  if (!out.length && item && item.orig) collect(item.orig);
+  return out;
+}
+
 function extractDynamicInfo(item) {
   const mod = item && item.modules && item.modules.module_dynamic ? item.modules.module_dynamic : {};
   const author = item && item.modules && item.modules.module_author ? (item.modules.module_author.name || '') : '';
@@ -2037,13 +2189,16 @@ function extractDynamicInfo(item) {
   let text = (mod.desc && mod.desc.text) || (archive && archive.desc) || '';
   const bvid = archive && archive.bvid ? archive.bvid : '';
   const title = archive && archive.title ? archive.title : '';
+  const pics = dynPicsOf(item);
   return {
     id: String(item && (item.id_str || item.id) || ''),
     type: item && item.type ? item.type : '动态',
     author: author,
     text: stripHtml(text).replace(/\s+/g, ' ').trim(),
     bvid: bvid,
-    title: title
+    title: title,
+    pics: pics,
+    cover: (archive && archive.cover) || pics[0] || ''
   };
 }
 
@@ -2121,8 +2276,16 @@ async function handleVideo(item, up, settings, env, handled, persist) {
   }
   if (needNotify && !notifyDone) {
     var didNotify = await performOnce(entry, 'notifyDone', 'notifyTried', function () {
-      var videoLines = uploadError ? [uploadError.indexOf('视频太大') >= 0 ? '<font color="warning">该视频太大，未自动下载</font>' : '<font color="warning">该视频上传失败</font>', '失败原因：' + truncate(uploadError, 150)] : null;
-      return sendWeCom(settings.wecomWebhook, '新视频', author, title, url, env, videoLines);
+      var videoLines = uploadError ? [uploadError.indexOf('视频太大') >= 0 ? '该视频太大，未自动下载' : '该视频上传失败', '原因：' + truncate(uploadError, 120)] : null;
+      // 图文卡片：标题 + 封面，点开跳转视频页（企微群机器人不支持直接发视频）
+      return notifyRich(settings.wecomWebhook, {
+        kind: '新视频',
+        author: author,
+        title: title,
+        url: url,
+        pic: item.pic || item.cover || '',
+        extraLines: videoLines
+      }, env);
     });
     if (didNotify) markHandled(persist, bvid, 'n');
   }
@@ -2159,13 +2322,56 @@ async function handleDynamic(item, up, settings, env, handled, persist) {
   }
   if (needNotify && !notifyDone) {
     var didNotify = await performOnce(entry, 'notifyDone', 'notifyTried', function () {
-      var dynLines = uploadError ? [uploadError.indexOf('视频太大') >= 0 ? '<font color="warning">该视频太大，未自动下载</font>' : '<font color="warning">该视频上传失败</font>', '失败原因：' + truncate(uploadError, 150)] : null;
-      return sendWeCom(settings.wecomWebhook, '新动态', info.author || up.name || up.mid, text, url, env, dynLines);
+      var dynLines = uploadError ? [uploadError.indexOf('视频太大') >= 0 ? '该视频太大，未自动下载' : '该视频上传失败', '原因：' + truncate(uploadError, 120)] : null;
+      return notifyRich(settings.wecomWebhook, {
+        kind: '新动态',
+        author: info.author || up.name || up.mid,
+        title: info.title || text,
+        text: info.title ? text : '',
+        url: url,
+        pic: info.cover,
+        extraLines: dynLines
+      }, env);
     });
     if (didNotify) markHandled(persist, bvid, 'n');
   }
   if (uploadError) throw new Error(uploadError);
   return true;
+}
+
+// 纯图片/图文动态通知：不下载，只发图文卡片（文字 + 首图封面，点击跳动态页），
+// 图片再用 image 消息逐张发出来。一轮最多 3 条、每条最多 4 张，避免一次性刷屏。
+async function handleImageDynamics(fresh, up, settings, env, result, next) {
+  if (!settings.wecomWebhook || up.notify === false) return;
+  var todo = [];
+  for (var i = 0; i < fresh.length; i++) {
+    var info = extractDynamicInfo(fresh[i]);
+    if (info.bvid) continue;                        // 视频动态走 handleDynamic（含下载）
+    if (!info.pics.length && !info.text) continue;   // 纯转发/无内容不打扰
+    todo.push({ item: fresh[i], info: info });
+  }
+  if (!todo.length) return;
+  todo = todo.slice(0, 3).reverse();                // 最新 3 条，按时间正序发
+  for (var j = 0; j < todo.length; j++) {
+    var t = todo[j];
+    var dynKey = 'dyn_' + String(t.info.id || '');
+    if (isHandled(next.handled, dynKey, 'n')) continue;
+    var dynUrl = /^\d+$/.test(t.info.id) ? 'https://t.bilibili.com/' + t.info.id : 'https://space.bilibili.com/' + String(up.mid) + '/dynamic';
+    try {
+      await notifyRich(settings.wecomWebhook, {
+        kind: t.info.pics.length ? '新图文动态' : '新动态',
+        author: t.info.author || up.name || up.mid,
+        title: t.info.text || '（图片动态）',
+        url: dynUrl,
+        pic: t.info.cover,
+        pics: t.info.pics
+      }, env);
+      markHandled(next.handled, dynKey, 'n');
+      result.dynamics.push({ up: up.name || up.mid, id: t.info.id, type: t.item.type || '动态', bvid: '' });
+    } catch (e) {
+      await addLog(env, 'error', '[' + (up.name || up.mid) + '] 图文动态通知失败：' + String(e && e.message || e));
+    }
+  }
 }
 
 async function checkVideos(up, settings, old, next, result, handled, env, srcStats) {
@@ -2299,7 +2505,12 @@ async function checkDynamics(up, settings, old, next, result, handled, env, srcS
     var info = extractDynamicInfo(item);
     return !!info.bvid && String(info.bvid) !== currentVideoBvid;
   });
-  if (!videoItems.length) { next.dyn = firstId; return; }
+  if (!videoItems.length) {
+    // 没有新的视频动态时，纯图片/图文动态同样要通知（此前这类动态会被静默跳过）
+    await handleImageDynamics(fresh, up, settings, env, result, next);
+    next.dyn = firstId;
+    return;
+  }
   var newestVideo = videoItems[0];
   var newestInfo = extractDynamicInfo(newestVideo);
   try {
