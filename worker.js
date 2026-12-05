@@ -3252,6 +3252,20 @@ if (path === '/api/check' && method === 'POST') {
     const settings = await getSettings(env);
     if (!settings.wecomWebhook) return json({ ok: false, error: '未配置企业微信Webhook' }, 400);
     try {
+      // rich=1 时发一条图文卡片（与真实更新通知同一条通道），用来验证封面/标题/跳转是否正常
+      var tbody = await readJson(request).catch(function () { return null; });
+      if (tbody && tbody.rich) {
+        var richDetail = await notifyRich(settings.wecomWebhook, {
+          kind: '测试卡片',
+          author: 'B站监控',
+          title: '这是一条图文卡片测试，点开可跳转 B站',
+          text: '能看到封面和标题就说明卡片通道正常',
+          url: 'https://www.bilibili.com/',
+          pic: tbody.pic || ''
+        }, env);
+        await addLog(env, 'info', '企微图文卡片测试成功：' + JSON.stringify(richDetail || ''));
+        return json({ ok: true, rich: true, detail: richDetail || null });
+      }
       const detail = await sendWeCom(settings.wecomWebhook, '测试消息', 'B站监控', '这是一条测试通知', 'https://www.bilibili.com/', env);
       await addLog(env, 'info', '企微测试成功：' + JSON.stringify(detail || ''));
       return json({ ok: true, detail: detail || null });
